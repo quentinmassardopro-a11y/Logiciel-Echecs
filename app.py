@@ -353,32 +353,44 @@ def calculer_nouveau_elo(r_a, r_b, score_a, k=40):
     return max(100, round(r_a + k * (score_a - e_a)))
 
 # --- LE VRAI SYSTÈME SUISSE OFFICIEL FIDE (Règles complètes) ---
-def generer_appariements_suisses(joueurs_scores, elos_dict, historique_rencontres, couleurs_historique=None, exempts_precedents=None, ronde=1):
+def generer_appariements_suisses(joueurs_scores, elos_dict, historique_rencontres, couleurs_historique=None, exempts_precedents=None, ronde=1, paires_forcees=None):
     """
     Système Suisse Officiel FIDE (Système Hollandais) :
-    1. Interdiction stricte de rematch (deux joueurs ne se rencontrent qu'une seule fois).
-    2. Gestion stricte de l'Exempt (Bye) :
+    1. Prise en charge optionnelle de paires forcées (Blancs vs Noirs).
+    2. Interdiction stricte de rematch (deux joueurs ne se rencontrent qu'une seule fois, sauf impossibilité mathématique).
+    3. Gestion stricte de l'Exempt (Bye) :
        - Attribué au joueur ayant le score le plus faible qui n'a JAMAIS été exempt.
        - Aucun joueur ne peut recevoir deux exempts dans le même tournoi.
-    3. Groupes de points homogènes (Score Brackets).
-    4. Moitié Haute contre Moitié Basse (Top Half vs Bottom Half) dans chaque groupe.
-    5. Downfloating du joueur au plus faible Élo si un groupe a un effectif impair.
-    6. Alternance et équilibre officiel des couleurs (Blancs / Noirs) :
-       - Pas 3 fois consécutives la même couleur.
-       - Équilibre de la balance Blancs/Noirs.
-       - Ronde 1 : alternance par échiquier (Table 1: Blanc au favori, Table 2: Noir, etc.)
-    7. Solveur récursif (Backtracking) garantissant de toujours trouver une solution valide sans blocage.
+    4. Groupes de points homogènes (Score Brackets) + Moitié Haute vs Moitié Basse.
+    5. Repli global garantissant que 100% des joueurs présents soient appariés (un seul exempt si effectif impair).
     """
     if couleurs_historique is None:
         couleurs_historique = {}
     if exempts_precedents is None:
         exempts_precedents = set()
-        
-    rencontres_connues = set(historique_rencontres)
-    joueurs_liste = list(joueurs_scores.keys())
+
+    rencontres_connues = {
+        (min(p[0], p[1]), max(p[0], p[1]))
+        for p in historique_rencontres
+        if len(p) == 2
+    }
+
+    # 0. Appliquer d'abord les paires forcées valides
+    appariements_forces = []
+    joueurs_forces = set()
+    for pa in (paires_forcees or []):
+        if len(pa) == 2:
+            jb, jn = pa[0], pa[1]
+            if jb in joueurs_scores and jn in joueurs_scores and jb != jn and jb not in joueurs_forces and jn not in joueurs_forces:
+                appariements_forces.append((jb, jn))
+                joueurs_forces.add(jb)
+                joueurs_forces.add(jn)
+                rencontres_connues.add((min(jb, jn), max(jb, jn)))
+
+    joueurs_liste = [j for j in joueurs_scores.keys() if j not in joueurs_forces]
     exempt = None
 
-    # 1. Sélection de l'Exempt si nombre impair de joueurs
+    # 1. Sélection de l'Exempt si nombre impair de joueurs restants
     if len(joueurs_liste) % 2 != 0:
         candidats_exempt = [j for j in joueurs_liste if j not in exempts_precedents]
         if not candidats_exempt:
@@ -390,7 +402,7 @@ def generer_appariements_suisses(joueurs_scores, elos_dict, historique_rencontre
         joueurs_liste = [j for j in joueurs_liste if j != exempt]
 
     if not joueurs_liste:
-        return [], exempt, rencontres_connues
+        return appariements_forces, exempt, rencontres_connues
 
     # 2. Tri général : par score décroissant, puis par Élo actif décroissant
     joueurs_liste.sort(key=lambda j: (joueurs_scores.get(j, 0.0), elos_dict.get(j, 400)), reverse=True)
@@ -493,49 +505,81 @@ def generer_appariements_suisses(joueurs_scores, elos_dict, historique_rencontre
     
     for grp in groupes_par_score:
         pool = restants + grp
+        unpaired_tail = []
         if len(pool) % 2 == 1:
             downfloater = pool.pop()
-            restants = [downfloater]
-        else:
-            restants = []
-            
-        paires_grp = apparier_groupe(pool, set(paires_finales))
+            unpaired_tail = [downfloater]
+
+        paires_done_keys = {(min(a, b), max(a, b)) for a, b in paires_finales}
+        paires_grp = apparier_groupe(pool, paires_done_keys)
         if paires_grp is not None:
             paires_finales.extend(paires_grp)
+            restants = unpaired_tail
         else:
-            restants = pool
+            # Conserver IMPÉRATIVEMENT l'éventuel downfloater pour ne jamais perdre de joueur
+            restants = pool + unpaired_tail
 
-    if restants:
-        # Solveur de secours sur les restants
-        def solve_reste(dispos, acc):
-            if not dispos:
+    def _solve_libre_sans_rematch(dispos):
+        steps = [0]
+        def _rec(rem, acc):
+            if not rem:
                 return acc
-            j1 = dispos[0]
-            candidats = dispos[1:]
-            candidats.sort(key=lambda c: (abs(joueurs_scores.get(j1, 0) - joueurs_scores.get(c, 0)), -elos_dict.get(c, 400)))
+            if steps[0] > 8000:
+                return None
+            steps[0] += 1
+            j1 = rem[0]
+            candidats = sorted(
+                rem[1:],
+                key=lambda c: (abs(joueurs_scores.get(j1, 0) - joueurs_scores.get(c, 0)), -elos_dict.get(c, 400))
+            )
             for j2 in candidats:
                 paire_cle = (min(j1, j2), max(j1, j2))
-                if paire_cle not in rencontres_connues and paire_cle not in acc:
-                    suite = [x for x in candidats if x != j2]
-                    res = solve_reste(suite, acc + [(j1, j2)])
+                if paire_cle not in rencontres_connues:
+                    res = _rec([x for x in rem[1:] if x != j2], acc + [(j1, j2)])
                     if res is not None:
                         return res
             return None
-            
-        paires_extra = solve_reste(restants, [])
-        if paires_extra:
+        return _rec(list(dispos), [])
+
+    if restants:
+        paires_extra = _solve_libre_sans_rematch(restants)
+        if paires_extra is not None:
             paires_finales.extend(paires_extra)
         else:
-            while len(restants) >= 2:
-                paires_finales.append((restants[0], restants[1]))
-                restants = restants[2:]
+            # Repli global sur tous les joueurs non forcés : si une solution sans rematch existe globalement, l'utiliser
+            paires_globales = _solve_libre_sans_rematch(joueurs_liste)
+            if paires_globales is not None:
+                paires_finales = paires_globales
+            else:
+                # Repli ultime en fin de tournoi fermé : préférer les paires sans rematch, sinon score proche
+                dispos_ultime = list(restants)
+                while len(dispos_ultime) >= 2:
+                    j1 = dispos_ultime.pop(0)
+                    candidats = sorted(
+                        dispos_ultime,
+                        key=lambda c: (
+                            1 if (min(j1, c), max(j1, c)) in rencontres_connues else 0,
+                            abs(joueurs_scores.get(j1, 0) - joueurs_scores.get(c, 0)),
+                            -elos_dict.get(c, 400),
+                        )
+                    )
+                    j2 = candidats[0]
+                    dispos_ultime.remove(j2)
+                    paires_finales.append((j1, j2))
+
+    # Filet de sécurité absolu : garantir qu'aucun joueur de joueurs_liste n'ait disparu
+    deja_apparies = {j for a, b in paires_finales for j in (a, b)}
+    manquants = [j for j in joueurs_liste if j not in deja_apparies]
+    while len(manquants) >= 2:
+        paires_finales.append((manquants.pop(0), manquants.pop(0)))
 
     # 5. Détermination finale des couleurs Blanc / Noir
-    appariements_finaux = []
+    appariements_finaux = list(appariements_forces)
+    offset_table = len(appariements_forces)
     for i, (p1, p2) in enumerate(paires_finales, 1):
         if elos_dict.get(p1, 400) < elos_dict.get(p2, 400):
             p1, p2 = p2, p1
-        blanc, noir = choisir_couleurs(p1, p2, i)
+        blanc, noir = choisir_couleurs(p1, p2, offset_table + i)
         appariements_finaux.append((blanc, noir))
         rencontres_connues.add((min(p1, p2), max(p1, p2)))
         
@@ -670,6 +714,92 @@ def annuler_ajustement_points(scores_tournoi, historique_ajustements, idx_aj):
         scores_tournoi[j] = round(scores_tournoi.get(j, 0.0) - delta, 1)
     return aj
 
+def forcer_appariement_ronde(appariements_ronde, exempt_ronde, exempts_passes, blanc_voulu, noir_voulu, resultats_en_cours=None, historique_rondes=None):
+    """
+    Force l'appariement (blanc_voulu vs noir_voulu) dans une ronde en cours,
+    en réappariant proprement leurs éventuels adversaires initiaux ou l'exempt.
+    Retourne (nouveaux_appariements, nouvel_exempt, nouveaux_resultats).
+    """
+    pairs = [list(p) for p in (appariements_ronde or [])]
+    res_map = {str(k): v for k, v in (resultats_en_cours or {}).items()}
+    if not blanc_voulu or not noir_voulu or blanc_voulu == noir_voulu:
+        return [tuple(p) for p in pairs], exempt_ronde, res_map
+
+    def _trouver_joueur(cible):
+        for idx_p, (a, b) in enumerate(pairs):
+            if a == cible:
+                return idx_p, b
+            if b == cible:
+                return idx_p, a
+        return None, None
+
+    idx_b, opp_b = _trouver_joueur(blanc_voulu)
+    idx_n, opp_n = _trouver_joueur(noir_voulu)
+    ex_precedents = {r.get('exempt') for r in (historique_rondes or []) if r.get('exempt')}
+
+    def _changer_exempt(ancien_ex, nouvel_ex):
+        if ancien_ex and ancien_ex in exempts_passes and ancien_ex not in ex_precedents:
+            exempts_passes.discard(ancien_ex)
+        if nouvel_ex:
+            exempts_passes.add(nouvel_ex)
+        return nouvel_ex
+
+    # Cas 1 : Déjà sur le même échiquier
+    if idx_b is not None and idx_b == idx_n:
+        if tuple(pairs[idx_b]) != (blanc_voulu, noir_voulu):
+            pairs[idx_b] = [blanc_voulu, noir_voulu]
+            res_map.pop(str(idx_b + 1), None)
+        return [tuple(p) for p in pairs], exempt_ronde, res_map
+
+    # Cas 2 : Sur deux échiquiers différents -> permuter les adversaires
+    if idx_b is not None and idx_n is not None:
+        pairs[idx_b] = [blanc_voulu, noir_voulu]
+        pairs[idx_n] = [opp_b, opp_n]
+        res_map.pop(str(idx_b + 1), None)
+        res_map.pop(str(idx_n + 1), None)
+        return [tuple(p) for p in pairs], exempt_ronde, res_map
+
+    # Cas 3 : L'un joue sur un échiquier, l'autre est l'exempt
+    if idx_b is not None and noir_voulu == exempt_ronde:
+        pairs[idx_b] = [blanc_voulu, noir_voulu]
+        res_map.pop(str(idx_b + 1), None)
+        nouvel_ex = _changer_exempt(exempt_ronde, opp_b)
+        return [tuple(p) for p in pairs], nouvel_ex, res_map
+
+    if idx_n is not None and blanc_voulu == exempt_ronde:
+        pairs[idx_n] = [blanc_voulu, noir_voulu]
+        res_map.pop(str(idx_n + 1), None)
+        nouvel_ex = _changer_exempt(exempt_ronde, opp_n)
+        return [tuple(p) for p in pairs], nouvel_ex, res_map
+
+    # Cas 4 : Au moins un des deux joueurs n'était pas encore placé (ex. retardataire)
+    if idx_b is not None and idx_n is None:
+        pairs[idx_b] = [blanc_voulu, noir_voulu]
+        res_map.pop(str(idx_b + 1), None)
+        if exempt_ronde and exempt_ronde != opp_b:
+            pairs.append([opp_b, exempt_ronde])
+            nouvel_ex = _changer_exempt(exempt_ronde, None)
+        else:
+            nouvel_ex = _changer_exempt(exempt_ronde, opp_b)
+        return [tuple(p) for p in pairs], nouvel_ex, res_map
+
+    if idx_n is not None and idx_b is None:
+        pairs[idx_n] = [blanc_voulu, noir_voulu]
+        res_map.pop(str(idx_n + 1), None)
+        if exempt_ronde and exempt_ronde != opp_n:
+            pairs.append([opp_n, exempt_ronde])
+            nouvel_ex = _changer_exempt(exempt_ronde, None)
+        else:
+            nouvel_ex = _changer_exempt(exempt_ronde, opp_n)
+        return [tuple(p) for p in pairs], nouvel_ex, res_map
+
+    # Cas 5 : Aucun n'est dans un échiquier (exempt + retardataire, ou 2 retardataires)
+    pairs.append([blanc_voulu, noir_voulu])
+    nouvel_ex = exempt_ronde
+    if exempt_ronde in (blanc_voulu, noir_voulu):
+        nouvel_ex = _changer_exempt(exempt_ronde, None)
+    return [tuple(p) for p in pairs], nouvel_ex, res_map
+
 def sauvegarder_etat_tournoi(creneau_tournoi):
     """Persiste l'état complet du tournoi en préservant les listes de joueurs ajoutés/retirés."""
     if 'etats_tournois' not in st.session_state['db']:
@@ -690,6 +820,7 @@ def sauvegarder_etat_tournoi(creneau_tournoi):
         },
         'exempt_ronde': st.session_state.get('exempt_ronde', None),
         'forfaits_ronde': list(st.session_state.get('forfaits_actuels', [])),
+        'paires_forcees': [list(p) for p in st.session_state.get('paires_forcees', [])],
         'historique_rondes': list(st.session_state.get('historique_rondes', [])),
         'historique_ajustements': list(st.session_state.get('historique_ajustements', []))
     })
@@ -2401,10 +2532,18 @@ else:
             with c_jour_ap: jour_appel = st.selectbox("Sélectionner le Jour :", options=list(structure_creneaux.keys()), key="jour_ap")
             with c_lieu_ap: lieu_appel = st.selectbox("Créneau :", options=structure_creneaux[jour_appel], key="lieu_ap")
             
-            liste_identites = st.session_state['db']['affectations_creneaux'].get(lieu_appel, [])
+            liste_identites = list(dict.fromkeys(st.session_state['db']['affectations_creneaux'].get(lieu_appel, [])))
             if not liste_identites: st.info("Aucun élève assigné à ce créneau.")
             else:
-                df_groupe = df[df["Identité"].isin(liste_identites)].drop_duplicates(subset=["ID_Dossier"])
+                df_groupe = df[df["Identité"].isin(liste_identites)].drop_duplicates(subset=["Identité"]).copy()
+                presents_dans_df = set(df_groupe["Identité"].dropna().tolist())
+                manquants_df = [ident for ident in liste_identites if ident not in presents_dans_df]
+                if manquants_df:
+                    df_manq = pd.DataFrame([
+                        {"Identité": m, "Nom": m, "Prénom": "", "Classe": "-", "ID_Dossier": "", "N° Portable": "", "N° Portable 2 (en cas d'urgence)": "", "Campagne": ""}
+                        for m in manquants_df
+                    ])
+                    df_groupe = pd.concat([df_groupe, df_manq], ignore_index=True)
                 total_appel = len(df_groupe)
                 # Trier par nom de famille (Nom) alphabétiquement
                 df_groupe = df_groupe.sort_values(by="Nom")
@@ -2456,6 +2595,8 @@ else:
                         "note": note_seance
                     }
                     sauvegarder_base_cloud(st.session_state['db'])
+                    st.session_state.pop(f"presents_tournoi_{lieu_appel}", None)
+                    st.session_state.pop(f"_appel_sig_{lieu_appel}", None)
                     st.success("Appel enregistré dans le Cloud !")
                 st.markdown("---")
                 st.markdown("#### 📥 Exporter la liste d'appel")
@@ -2519,8 +2660,8 @@ else:
                 appel_du_jour = st.session_state['db'].get('historique_appels', {}).get(date_jour, {}).get(creneau_tournoi)
                 
                 if appel_du_jour is not None:
-                    presents_appel = [e for e in appel_du_jour.get('presents', []) if e in joueurs_inscrits]
-                    absents_appel = [e for e in appel_du_jour.get('absents', []) if e in joueurs_inscrits]
+                    presents_appel = list(dict.fromkeys(e for e in appel_du_jour.get('presents', []) if e in joueurs_inscrits))
+                    absents_appel = list(dict.fromkeys(e for e in appel_du_jour.get('absents', []) if e in joueurs_inscrits))
                     # Élèves non pointés
                     for j in joueurs_inscrits:
                         if j not in presents_appel and j not in absents_appel:
@@ -2530,16 +2671,35 @@ else:
                     if absents_appel:
                         st.warning(f"🚫 **Élèves absents placés en FORFAIT pour la ronde en cours (0 pt) :** " + ", ".join(absents_appel))
                     default_selection = presents_appel
+                    appel_sig = ("appel", tuple(presents_appel), tuple(absents_appel))
                 else:
                     st.info(f"ℹ️ Aucun appel n'a encore été enregistré aujourd'hui ({date_jour}) pour **{creneau_tournoi}** dans l'onglet **'📋 Faire l'Appel'**. Les élèves retirés ci-dessous seront considérés en forfait.")
                     default_selection = joueurs_inscrits
+                    appel_sig = ("tous", tuple(joueurs_inscrits))
 
-                joueurs_presents = st.multiselect(
-                    "Élèves participant à la ronde (les absents non sélectionnés sont en forfait) :",
-                    options=joueurs_inscrits,
-                    default=default_selection,
-                    key=f"presents_tournoi_{creneau_tournoi}"
-                )
+                # Si l'appel du jour ou les inscrits ont changé, rafraîchir automatiquement la sélection
+                if st.session_state.get(f"_appel_sig_{creneau_tournoi}") != appel_sig:
+                    st.session_state[f"_appel_sig_{creneau_tournoi}"] = appel_sig
+                    st.session_state.pop(f"presents_tournoi_{creneau_tournoi}", None)
+                elif f"presents_tournoi_{creneau_tournoi}" in st.session_state:
+                    st.session_state[f"presents_tournoi_{creneau_tournoi}"] = [
+                        j for j in st.session_state[f"presents_tournoi_{creneau_tournoi}"] if j in joueurs_inscrits
+                    ]
+
+                c_pres_sel, c_pres_btn = st.columns([4, 1.3])
+                with c_pres_sel:
+                    joueurs_presents = st.multiselect(
+                        "Élèves participant à la ronde (les absents non sélectionnés sont en forfait) :",
+                        options=joueurs_inscrits,
+                        default=default_selection,
+                        key=f"presents_tournoi_{creneau_tournoi}"
+                    )
+                with c_pres_btn:
+                    st.write("")
+                    if st.button("🔄 Resynchro Appel", key=f"btn_resync_appel_{creneau_tournoi}", use_container_width=True):
+                        st.session_state.pop(f"presents_tournoi_{creneau_tournoi}", None)
+                        st.session_state[f"_appel_sig_{creneau_tournoi}"] = appel_sig
+                        st.rerun()
                 joueurs_forfaits = [j for j in joueurs_inscrits if j not in joueurs_presents]
                 
                 c_part1, c_part2 = st.columns(2)
@@ -2572,6 +2732,7 @@ else:
                         st.session_state['appariements_ronde'] = [tuple(p) for p in etat_sauve.get('appariements', [])]
                         st.session_state['resultats_en_cours'] = {str(k): v for k, v in etat_sauve.get('resultats_en_cours', {}).items()}
                         st.session_state['exempt_ronde'] = etat_sauve.get('exempt_ronde', None)
+                        st.session_state['paires_forcees'] = [tuple(p) for p in etat_sauve.get('paires_forcees', [])]
                         st.session_state['historique_rondes'] = list(etat_sauve.get('historique_rondes', []))
                         st.session_state['historique_ajustements'] = list(etat_sauve.get('historique_ajustements', []))
                         st.session_state['tournoi_en_cours'] = creneau_tournoi
@@ -2585,6 +2746,7 @@ else:
                         st.session_state['appariements_ronde'] = []
                         st.session_state['resultats_en_cours'] = {}
                         st.session_state['exempt_ronde'] = None
+                        st.session_state['paires_forcees'] = []
                         st.session_state['historique_rondes'] = []
                         st.session_state['historique_ajustements'] = []
                         st.session_state['tournoi_en_cours'] = creneau_tournoi
@@ -2593,6 +2755,7 @@ else:
                 if 'historique_rondes' not in st.session_state: st.session_state['historique_rondes'] = []
                 if 'historique_ajustements' not in st.session_state: st.session_state['historique_ajustements'] = []
                 if 'resultats_en_cours' not in st.session_state: st.session_state['resultats_en_cours'] = {}
+                if 'paires_forcees' not in st.session_state: st.session_state['paires_forcees'] = []
                 for j in joueurs_inscrits:
                     if j not in st.session_state['scores_tournoi']: st.session_state['scores_tournoi'][j] = 0.0
                     if j not in st.session_state['adversaires_tournoi']: st.session_state['adversaires_tournoi'][j] = []
@@ -2805,6 +2968,37 @@ else:
 
                 st.markdown("---")
                 # --- 4. GÉNÉRATION DE LA RONDE (SYSTÈME SUISSE OFFICIEL FIDE) ---
+                paires_forcees_actuelles = [
+                    (jb, jn) for jb, jn in st.session_state.get('paires_forcees', [])
+                    if jb in joueurs_presents and jn in joueurs_presents and jb != jn
+                ]
+                if not st.session_state.get('appariements_ronde'):
+                    with st.expander("🤝 Forcer un appariement avant de générer la ronde (optionnel)", expanded=bool(paires_forcees_actuelles)):
+                        st.caption("Choisissez 2 joueurs qui s'affronteront obligatoirement lors de la prochaine ronde générée. Le système Suisse appariera tous les autres normalement.")
+                        deja_forces = {p for pair in paires_forcees_actuelles for p in pair}
+                        dispos_pour_force = [j for j in joueurs_presents if j not in deja_forces]
+                        if len(dispos_pour_force) >= 2:
+                            c_fp1, c_fp2, c_fp3 = st.columns([2, 2, 1.4])
+                            sel_fp_b = c_fp1.selectbox("⚪ Joueur Blancs :", dispos_pour_force, key=f"pre_fp_b_{creneau_tournoi}")
+                            sel_fp_n = c_fp2.selectbox("⚫ Joueur Noirs :", [j for j in dispos_pour_force if j != sel_fp_b], key=f"pre_fp_n_{creneau_tournoi}")
+                            with c_fp3:
+                                st.write("")
+                                if st.button("🔒 Imposer ce match", key=f"btn_add_pre_fp_{creneau_tournoi}", use_container_width=True):
+                                    st.session_state['paires_forcees'] = paires_forcees_actuelles + [(sel_fp_b, sel_fp_n)]
+                                    sauvegarder_etat_tournoi(creneau_tournoi)
+                                    st.rerun()
+                        elif len(joueurs_presents) >= 2:
+                            st.info("Tous les joueurs disponibles sont déjà placés dans un match forcé.")
+
+                        for idx_fp, (fp_b, fp_n) in enumerate(paires_forcees_actuelles):
+                            c_fpl1, c_fpl2 = st.columns([4, 1])
+                            c_fpl1.write(f"🔒 **Match forcé {idx_fp + 1} :** ⚪ {fp_b} 🆚 ⚫ {fp_n}")
+                            if c_fpl2.button("🗑️", key=f"del_pre_fp_{creneau_tournoi}_{idx_fp}"):
+                                paires_forcees_actuelles.pop(idx_fp)
+                                st.session_state['paires_forcees'] = paires_forcees_actuelles
+                                sauvegarder_etat_tournoi(creneau_tournoi)
+                                st.rerun()
+
                 if st.button("🎲 Générer la Ronde (Système Suisse)"):
                     if len(joueurs_presents) < 2:
                         st.error("⚠️ Au moins 2 élèves présents sont nécessaires pour générer une ronde.")
@@ -2818,11 +3012,13 @@ else:
                             historique_rencontres=st.session_state['historique_rencontres'],
                             couleurs_historique=st.session_state['couleurs_tournoi'],
                             exempts_precedents=st.session_state['exempts_passes'],
-                            ronde=st.session_state['ronde_actuelle']
+                            ronde=st.session_state['ronde_actuelle'],
+                            paires_forcees=paires_forcees_actuelles
                         )
                         for i_clr in range(1, len(pairs) + 2):
                             st.session_state.pop(f"res_{creneau_tournoi}_{st.session_state['ronde_actuelle']}_{i_clr}", None)
                         st.session_state['appariements_ronde'] = pairs
+                        st.session_state['paires_forcees'] = []
                         st.session_state['resultats_en_cours'] = {}
                         st.session_state['exempt_ronde'] = exempt
                         if exempt:
@@ -2839,6 +3035,73 @@ else:
                     if joueurs_forfaits:
                         st.caption(f"🚫 **Forfaits cette ronde :** {', '.join(joueurs_forfaits)} *(0 pt attribué)*")
 
+                    # Détection automatique de joueurs présents non encore placés dans cette ronde (ex. retardataires)
+                    joueurs_places_ronde = {p for pair in st.session_state['appariements_ronde'] for p in pair}
+                    if st.session_state.get('exempt_ronde'):
+                        joueurs_places_ronde.add(st.session_state['exempt_ronde'])
+                    joueurs_non_apparies = [j for j in joueurs_presents if j not in joueurs_places_ronde]
+                    if joueurs_non_apparies:
+                        st.warning(f"⚠️ **{len(joueurs_non_apparies)} joueur(s) présent(s) non apparié(s) dans cette ronde :** {', '.join(joueurs_non_apparies)}")
+                        if st.button("➕ Apparier automatiquement ces joueurs dans cette ronde", key=f"btn_pair_missing_{creneau_tournoi}"):
+                            manq = list(joueurs_non_apparies)
+                            nv_pairs = list(st.session_state['appariements_ronde'])
+                            cur_ex = st.session_state.get('exempt_ronde')
+                            while len(manq) >= 2:
+                                j_a, j_b = manq.pop(0), manq.pop(0)
+                                if elos_actifs.get(j_a, 400) < elos_actifs.get(j_b, 400):
+                                    j_a, j_b = j_b, j_a
+                                nv_pairs.append((j_a, j_b))
+                            if manq:
+                                dernier = manq[0]
+                                if cur_ex:
+                                    nv_pairs.append((cur_ex, dernier))
+                                    ex_hist = {r.get('exempt') for r in st.session_state.get('historique_rondes', []) if r.get('exempt')}
+                                    if cur_ex not in ex_hist:
+                                        st.session_state['exempts_passes'].discard(cur_ex)
+                                    cur_ex = None
+                                else:
+                                    cur_ex = dernier
+                                    st.session_state['exempts_passes'].add(dernier)
+                            st.session_state['appariements_ronde'] = nv_pairs
+                            st.session_state['exempt_ronde'] = cur_ex
+                            st.session_state['historique_rencontres'] = reconstruire_rencontres(st.session_state['adversaires_tournoi']) | {
+                                (min(a, b), max(a, b)) for a, b in nv_pairs
+                            }
+                            sauvegarder_etat_tournoi(creneau_tournoi)
+                            st.session_state['msg_tournoi_action'] = f"✅ Joueur(s) intégré(s) dans la ronde : {', '.join(joueurs_non_apparies)}."
+                            st.rerun()
+
+                    with st.expander("🔀 Forcer / modifier un appariement entre 2 joueurs sur cette ronde"):
+                        st.caption("Sélectionnez deux joueurs pour qu'ils s'affrontent (Blancs vs Noirs) sur cette ronde : leurs anciens adversaires sont réappariés automatiquement entre eux.")
+                        candidats_force_live = sorted(set(joueurs_presents) | joueurs_places_ronde)
+                        if len(candidats_force_live) >= 2:
+                            c_fl1, c_fl2, c_fl3 = st.columns([2, 2, 1.5])
+                            sel_fl_b = c_fl1.selectbox("⚪ Joueur Blancs :", candidats_force_live, key=f"live_fp_b_{creneau_tournoi}")
+                            sel_fl_n = c_fl2.selectbox("⚫ Joueur Noirs :", [j for j in candidats_force_live if j != sel_fl_b], key=f"live_fp_n_{creneau_tournoi}")
+                            with c_fl3:
+                                st.write("")
+                                if st.button("⚡ Forcer ce match", key=f"btn_force_live_{creneau_tournoi}", use_container_width=True):
+                                    nv_pairs, nv_ex, nv_res = forcer_appariement_ronde(
+                                        st.session_state['appariements_ronde'],
+                                        st.session_state.get('exempt_ronde'),
+                                        st.session_state['exempts_passes'],
+                                        sel_fl_b,
+                                        sel_fl_n,
+                                        resultats_en_cours=st.session_state.get('resultats_en_cours', {}),
+                                        historique_rondes=st.session_state.get('historique_rondes', [])
+                                    )
+                                    for i_clr in range(1, max(len(nv_pairs), len(st.session_state['appariements_ronde'])) + 2):
+                                        st.session_state.pop(f"res_{creneau_tournoi}_{st.session_state['ronde_actuelle']}_{i_clr}", None)
+                                    st.session_state['appariements_ronde'] = nv_pairs
+                                    st.session_state['exempt_ronde'] = nv_ex
+                                    st.session_state['resultats_en_cours'] = nv_res
+                                    st.session_state['historique_rencontres'] = reconstruire_rencontres(st.session_state['adversaires_tournoi']) | {
+                                        (min(a, b), max(a, b)) for a, b in nv_pairs
+                                    }
+                                    sauvegarder_etat_tournoi(creneau_tournoi)
+                                    st.session_state['msg_tournoi_action'] = f"⚡ Appariement forcé enregistré : ⚪ {sel_fl_b} vs ⚫ {sel_fl_n}."
+                                    st.rerun()
+
                     if st.button("📺 Afficher en Plein Écran (Pour vidéoprojecteur)"):
                         st.session_state['plein_ecran_ronde'] = True
                         st.rerun()
@@ -2847,12 +3110,16 @@ else:
                     res_en_cours = st.session_state.get('resultats_en_cours', {})
                     resultats_saisis = []
                     for i, (j1, j2) in enumerate(st.session_state['appariements_ronde'], 1):
-                        sym1 = "⚡" if "FIDE" in types_elos[j1] else ("🇫🇷" if "National" in types_elos[j1] else "🦐")
-                        sym2 = "⚡" if "FIDE" in types_elos[j2] else ("🇫🇷" if "National" in types_elos[j2] else "🦐")
+                        t1 = types_elos.get(j1, "🦐 Crevette")
+                        t2 = types_elos.get(j2, "🦐 Crevette")
+                        e1 = elos_actifs.get(j1, 400)
+                        e2 = elos_actifs.get(j2, 400)
+                        sym1 = "⚡" if "FIDE" in t1 else ("🇫🇷" if "National" in t1 else "🦐")
+                        sym2 = "⚡" if "FIDE" in t2 else ("🇫🇷" if "National" in t2 else "🦐")
                         pts1 = st.session_state['scores_tournoi'].get(j1, 0.0)
                         pts2 = st.session_state['scores_tournoi'].get(j2, 0.0)
                         c_ech, c_res = st.columns([3, 2])
-                        c_ech.markdown(f"**Échiquier {i} :** ⚪ **{j1}** [{pts1} pts] ({elos_actifs[j1]} {sym1})  🆚  ⚫ **{j2}** [{pts2} pts] ({elos_actifs[j2]} {sym2})")
+                        c_ech.markdown(f"**Échiquier {i} :** ⚪ **{j1}** [{pts1} pts] ({e1} {sym1})  🆚  ⚫ **{j2}** [{pts2} pts] ({e2} {sym2})")
                         w_key = f"res_{creneau_tournoi}_{st.session_state['ronde_actuelle']}_{i}"
                         val_sauvee = res_en_cours.get(str(i), "Sélectionner...")
                         idx_def = options_res.index(val_sauvee) if val_sauvee in options_res else 0
@@ -2861,9 +3128,11 @@ else:
                         
                     if st.session_state.get('exempt_ronde'):
                         ex = st.session_state['exempt_ronde']
-                        sym_ex = "⚡" if "FIDE" in types_elos[ex] else ("🇫🇷" if "National" in types_elos[ex] else "🦐")
+                        t_ex = types_elos.get(ex, "🦐 Crevette")
+                        e_ex = elos_actifs.get(ex, 400)
+                        sym_ex = "⚡" if "FIDE" in t_ex else ("🇫🇷" if "National" in t_ex else "🦐")
                         pts_ex = st.session_state['scores_tournoi'].get(ex, 0.0)
-                        st.warning(f"👑 **Exempt (+1 pt) :** {ex} [{pts_ex} pts] ({elos_actifs[ex]} {sym_ex})")
+                        st.warning(f"👑 **Exempt (+1 pt) :** {ex} [{pts_ex} pts] ({e_ex} {sym_ex})")
 
                     nouveaux_res_en_cours = {
                         str(idx_m): val_m
@@ -2893,13 +3162,13 @@ else:
                             ronde_validee = st.session_state['ronde_actuelle']
 
                             for m_idx, (j1, j2, res) in enumerate(resultats_saisis):
-                                st.session_state['adversaires_tournoi'][j1].append(j2)
-                                st.session_state['adversaires_tournoi'][j2].append(j1)
-                                st.session_state['couleurs_tournoi'][j1].append('B')
-                                st.session_state['couleurs_tournoi'][j2].append('N')
+                                st.session_state['adversaires_tournoi'].setdefault(j1, []).append(j2)
+                                st.session_state['adversaires_tournoi'].setdefault(j2, []).append(j1)
+                                st.session_state['couleurs_tournoi'].setdefault(j1, []).append('B')
+                                st.session_state['couleurs_tournoi'].setdefault(j2, []).append('N')
                                 
-                                elo1, elo2 = elos_actifs[j1], elos_actifs[j2]
-                                type1, type2 = types_elos[j1], types_elos[j2]
+                                elo1, elo2 = elos_actifs.get(j1, 400), elos_actifs.get(j2, 400)
+                                type1, type2 = types_elos.get(j1, "🦐 Crevette"), types_elos.get(j2, "🦐 Crevette")
                                 s1, s2 = scores_depuis_resultat(res)
 
                                 st.session_state['scores_tournoi'][j1] = round(st.session_state['scores_tournoi'].get(j1, 0.0) + s1, 1)
